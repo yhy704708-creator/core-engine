@@ -1,0 +1,12 @@
+{
+  "name": "core-engine",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Core — engine. Cloudflare Worker backend (D1 + KV).",
+  "type": "module",
+  "scripts": {
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "db:init": "npx wrangler d1 execute core-engine-db --remote --file=./schema.sql"
+  }
+}

@@ -1,0 +1,304 @@
+// Core — engine (backend)
+//
+// Cloudflare Worker. Bindings: kv (KV namespace), d1 (D1 database).
+// Runs on the free workers.dev hostname, so it needs no subdomain of the site.
+//
+// Money rules baked into this file:
+//   - Visitors never touch the engine. Every data route needs a session.
+//   - A signed in browser talks to us once per sync interval (8h by default),
+//     and that single call carries the queued searches and returns the profile.
+//   - Hot reads come from KV; D1 is written in batches, never per keystroke.
+
+import { json, fail, body, preflight, str } from './lib/http.js';
+import {
+  hashPassword,
+  verifyPassword,
+  createSession,
+  dropSession,
+  requireUser,
+  exchangeCoreAccount,
+  publicUser,
+  cacheProfile,
+} from './lib/auth.js';
+import {
+  readHistory,
+  mergeHistory,
+  persistToD1,
+  clearHistory,
+  pruneAll,
+  ttlDays,
+} from './lib/history.js';
+import { now, uid } from './lib/store.js';
+
+const VERSION = '0.1.0';
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const USERNAME_RE = /^[a-z0-9._-]{3,32}$/;
+
+function syncHours(env) {
+  const hours = Number(env.SYNC_INTERVAL_HOURS || 8);
+  return hours > 0 ? hours : 8;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const method = request.method.toUpperCase();
+
+    if (method === 'OPTIONS') return preflight(env, request);
+
+    try {
+      if (path === '/' && method === 'GET') {
+        return json(env, request, {
+          ok: true,
+          service: 'core-engine',
+          version: VERSION,
+          sync_interval_hours: syncHours(env),
+          history_days: ttlDays(env),
+        });
+      }
+
+      if (path === '/v1/health' && method === 'GET') {
+        return json(env, request, { ok: true, time: now() });
+      }
+
+      if (path === '/v1/auth/register' && method === 'POST') return register(request, env);
+      if (path === '/v1/auth/login' && method === 'POST') return login(request, env);
+      if (path === '/v1/auth/core-account' && method === 'POST') return coreAccount(request, env);
+      if (path === '/v1/auth/logout' && method === 'POST') return logout(request, env);
+
+      if (path === '/v1/me' && method === 'GET') return me(request, env);
+      if (path === '/v1/sync' && method === 'POST') return sync(request, env);
+
+      if (path === '/v1/history' && method === 'GET') return historyGet(request, env);
+      if (path === '/v1/history' && method === 'DELETE') return historyClear(request, env);
+
+      if (path === '/v1/core-account/profile' && method === 'GET') return coreProfile(request, env, url);
+
+      return fail(env, request, 404, 'not_found', 'No such route.');
+    } catch (err) {
+      return fail(env, request, 500, 'engine_error', String(err && err.message ? err.message : err));
+    }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(pruneAll(env));
+  },
+};
+
+// --- accounts -----------------------------------------------------------
+
+async function register(request, env) {
+  const data = await body(request);
+  const email = str(data.email, 200).toLowerCase();
+  const password = str(data.password, 200);
+  const username = str(data.username, 32).toLowerCase();
+  const displayName = str(data.name || data.display_name, 60) || username || email.split('@')[0];
+
+  if (!EMAIL_RE.test(email)) return fail(env, request, 400, 'bad_email', 'That email looks wrong.');
+  if (password.length < 8) return fail(env, request, 400, 'weak_password', 'Use at least 8 characters.');
+  if (!USERNAME_RE.test(username)) {
+    return fail(env, request, 400, 'bad_username', 'Username: 3-32 chars, a-z 0-9 . _ -');
+  }
+
+  const clash = await env.d1
+    .prepare('SELECT id FROM users WHERE email = ? OR username = ?')
+    .bind(email, username)
+    .first();
+  if (clash) return fail(env, request, 409, 'taken', 'That email or username is already used.');
+
+  const id = uid('u_');
+  const ts = now();
+  await env.d1
+    .prepare(
+      `INSERT INTO users (id, email, username, display_name, avatar_url, password_hash, provider, provider_sub, created_at, last_seen_at)
+       VALUES (?, ?, ?, ?, NULL, ?, 'local', NULL, ?, ?)`,
+    )
+    .bind(id, email, username, displayName, await hashPassword(password), ts, ts)
+    .run();
+
+  const user = { id, email, username, name: displayName, avatar: null, provider: 'local', created_at: ts };
+  await cacheProfile(env, user);
+  const session = await createSession(env, id);
+  return json(env, request, { ok: true, user, ...session, sync_interval_hours: syncHours(env) }, 201);
+}
+
+async function login(request, env) {
+  const data = await body(request);
+  const email = str(data.email, 200).toLowerCase();
+  const password = str(data.password, 200);
+  if (!email || !password) return fail(env, request, 400, 'missing_fields', 'Email and password are required.');
+
+  const row = await env.d1.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
+  if (!row || !row.password_hash) return fail(env, request, 401, 'bad_credentials', 'Wrong email or password.');
+  if (!(await verifyPassword(password, row.password_hash))) {
+    return fail(env, request, 401, 'bad_credentials', 'Wrong email or password.');
+  }
+
+  await touch(env, row.id);
+  const user = publicUser(row);
+  await cacheProfile(env, user);
+  const session = await createSession(env, row.id);
+  return json(env, request, { ok: true, user, ...session, sync_interval_hours: syncHours(env) });
+}
+
+async function coreAccount(request, env) {
+  const data = await body(request);
+  const raw = str(data.token, 4000);
+  if (!raw) return fail(env, request, 400, 'missing_token', 'Core Account token is required.');
+
+  const profile = await exchangeCoreAccount(env, raw);
+  if (profile.error) {
+    const status = profile.error === 'core_account_not_configured' ? 501 : 401;
+    return fail(env, request, status, profile.error, 'Core Account sign-in is not available yet.');
+  }
+
+  const ts = now();
+  let row = await env.d1
+    .prepare('SELECT * FROM users WHERE provider = ? AND provider_sub = ?')
+    .bind(profile.provider, profile.providerSub)
+    .first();
+
+  if (row) {
+    await env.d1
+      .prepare('UPDATE users SET display_name = ?, avatar_url = ?, email = COALESCE(email, ?), last_seen_at = ? WHERE id = ?')
+      .bind(profile.displayName, profile.avatarUrl, profile.email, ts, row.id)
+      .run();
+    row = { ...row, display_name: profile.displayName, avatar_url: profile.avatarUrl, last_seen_at: ts };
+  } else {
+    let username = profile.username ? profile.username.toLowerCase() : null;
+    if (username && !USERNAME_RE.test(username)) username = null;
+    if (username) {
+      const taken = await env.d1.prepare('SELECT id FROM users WHERE username = ?').bind(username).first();
+      if (taken) username = null;
+    }
+    let email = profile.email;
+    if (email) {
+      const taken = await env.d1.prepare('SELECT id FROM users WHERE email = ?').bind(email).first();
+      if (taken) email = null;
+    }
+    const id = uid('u_');
+    await env.d1
+      .prepare(
+        `INSERT INTO users (id, email, username, display_name, avatar_url, password_hash, provider, provider_sub, created_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+      )
+      .bind(id, email, username, profile.displayName, profile.avatarUrl, profile.provider, profile.providerSub, ts, ts)
+      .run();
+    row = {
+      id,
+      email,
+      username,
+      display_name: profile.displayName,
+      avatar_url: profile.avatarUrl,
+      provider: profile.provider,
+      created_at: ts,
+      last_seen_at: ts,
+    };
+  }
+
+  const user = publicUser(row);
+  await cacheProfile(env, user);
+  const session = await createSession(env, row.id);
+  return json(env, request, { ok: true, user, ...session, sync_interval_hours: syncHours(env) });
+}
+
+async function logout(request, env) {
+  await dropSession(env, request);
+  return json(env, request, { ok: true });
+}
+
+async function touch(env, userId) {
+  const key = `t:${userId}`;
+  const ts = now();
+  const gap = syncHours(env) * 3600;
+  const last = await env.kv.get(key);
+  if (!last || ts - Number(last) >= gap) {
+    await env.kv.put(key, String(ts), { expirationTtl: 30 * 86400 });
+    await env.d1.prepare('UPDATE users SET last_seen_at = ? WHERE id = ?').bind(ts, userId).run();
+  }
+}
+
+// --- data ---------------------------------------------------------------
+
+async function me(request, env) {
+  const auth = await requireUser(env, request);
+  if (auth.error) return fail(env, request, 401, auth.error, 'Sign in first.');
+  return json(env, request, {
+    ok: true,
+    user: auth.user,
+    sync_interval_hours: syncHours(env),
+    history_days: ttlDays(env),
+  });
+}
+
+// The one call a signed in browser makes per interval: identify, drop queued
+// searches, get the rolling window back. One request, both directions.
+async function sync(request, env) {
+  const auth = await requireUser(env, request);
+  if (auth.error) return fail(env, request, 401, auth.error, 'Sign in first.');
+
+  const data = await body(request);
+  const queued = Array.isArray(data.searches) ? data.searches : [];
+  const days = ttlDays(env);
+
+  let list = await readHistory(env, auth.user.id);
+  let written = 0;
+  if (queued.length) {
+    const { merged, fresh } = await mergeHistory(env, auth.user.id, queued);
+    list = merged;
+    written = await persistToD1(env, auth.user.id, fresh);
+  }
+
+  await touch(env, auth.user.id);
+
+  return json(env, request, {
+    ok: true,
+    user: auth.user,
+    history: list,
+    stored: written,
+    history_days: days,
+    sync_interval_hours: syncHours(env),
+    next_sync_at: now() + syncHours(env) * 3600,
+  });
+}
+
+async function historyGet(request, env) {
+  const auth = await requireUser(env, request);
+  if (auth.error) return fail(env, request, 401, auth.error, 'Sign in first.');
+  const list = await readHistory(env, auth.user.id);
+  return json(env, request, { ok: true, history: list, history_days: ttlDays(env) });
+}
+
+async function historyClear(request, env) {
+  const auth = await requireUser(env, request);
+  if (auth.error) return fail(env, request, 401, auth.error, 'Sign in first.');
+  await clearHistory(env, auth.user.id);
+  return json(env, request, { ok: true, history: [] });
+}
+
+// Core Account pulls a user's summary from here. Service token, not a session.
+async function coreProfile(request, env, url) {
+  const expected = env.CORE_ACCOUNT_SERVICE_TOKEN;
+  const given = request.headers.get('X-Core-Service') || '';
+  if (!expected) return fail(env, request, 501, 'not_configured', 'Core Account bridge is not configured.');
+  if (given !== expected) return fail(env, request, 403, 'forbidden', 'Bad service token.');
+
+  const id = str(url.searchParams.get('user_id'), 64);
+  const email = str(url.searchParams.get('email'), 200).toLowerCase();
+  if (!id && !email) return fail(env, request, 400, 'missing_user', 'Pass user_id or email.');
+
+  const row = id
+    ? await env.d1.prepare('SELECT * FROM users WHERE id = ?').bind(id).first()
+    : await env.d1.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
+  if (!row) return fail(env, request, 404, 'not_found', 'No such user.');
+
+  const list = await readHistory(env, row.id);
+  return json(env, request, {
+    ok: true,
+    user: publicUser(row),
+    history_days: ttlDays(env),
+    history: list,
+    last_seen_at: row.last_seen_at,
+  });
+}
