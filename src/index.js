@@ -29,8 +29,9 @@ import {
   ttlDays,
 } from './lib/history.js';
 import { now, uid } from './lib/store.js';
+import { ensureSchema } from './lib/schema.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.1.1';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME_RE = /^[a-z0-9._-]{3,32}$/;
 
@@ -46,6 +47,13 @@ export default {
     const method = request.method.toUpperCase();
 
     if (method === 'OPTIONS') return preflight(env, request);
+
+    // First request on a fresh database creates the tables. Cheap no-op after that.
+    try {
+      await ensureSchema(env);
+    } catch (err) {
+      console.error('schema init failed', err && err.message);
+    }
 
     try {
       if (path === '/' && method === 'GET') {
@@ -82,6 +90,11 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
+    try {
+      await ensureSchema(env);
+    } catch (err) {
+      console.error('schema init failed', err && err.message);
+    }
     ctx.waitUntil(pruneAll(env));
   },
 };
