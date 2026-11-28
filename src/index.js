@@ -30,6 +30,14 @@ import {
 } from './lib/history.js';
 import { now, uid } from './lib/store.js';
 import { ensureSchema } from './lib/schema.js';
+import {
+  authorizeUrl as caAuthorizeUrl,
+  configured as caConfigured,
+  exchangeCode as caExchangeCode,
+  userinfo as caUserinfo,
+  openState as caOpenState,
+  takeState as caTakeState,
+} from './lib/core-account.js';
 
 const VERSION = '0.1.1';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -72,6 +80,8 @@ export default {
 
       if (path === '/v1/auth/register' && method === 'POST') return register(request, env);
       if (path === '/v1/auth/login' && method === 'POST') return login(request, env);
+      if (path === '/v1/auth/core-account/start' && method === 'POST') return coreAccountStart(request, env);
+      if (path === '/v1/auth/core-account/exchange' && method === 'POST') return coreAccountExchange(request, env);
       if (path === '/v1/auth/core-account' && method === 'POST') return coreAccount(request, env);
       if (path === '/v1/auth/logout' && method === 'POST') return logout(request, env);
 
@@ -155,6 +165,39 @@ async function login(request, env) {
   return json(env, request, { ok: true, user, ...session, sync_interval_hours: syncHours(env) });
 }
 
+async function coreAccountStart(request, env) {
+  const data = await body(request);
+  const next = str(data.next, 500) || '/';
+  if (!caConfigured(env)) {
+    return fail(env, request, 501, 'core_account_not_configured', 'Core Account sign-in is not set up yet.');
+  }
+  const state = await caOpenState(env, next);
+  return json(env, request, { ok: true, url: caAuthorizeUrl(env, state) });
+}
+
+async function coreAccountExchange(request, env) {
+  const data = await body(request);
+  const code = str(data.code, 4000);
+  const state = str(data.state, 200);
+  if (!code) return fail(env, request, 400, 'missing_code', 'The sign in code is missing.');
+
+  const saved = await caTakeState(env, state);
+  if (!saved) return fail(env, request, 400, 'bad_state', 'That sign in link expired. Try again.');
+
+  const exchanged = await caExchangeCode(env, code);
+  if (exchanged.error) {
+    const status = exchanged.error === 'core_account_not_configured' ? 501 : 401;
+    return fail(env, request, status, exchanged.error, 'Core Account rejected that sign in.');
+  }
+
+  const profile = await caUserinfo(env, exchanged.token);
+  if (profile.error) {
+    return fail(env, request, 401, profile.error, 'Could not read that account.');
+  }
+
+  return signInProfile(env, request, profile, { next: saved.next || '/' });
+}
+
 async function coreAccount(request, env) {
   const data = await body(request);
   const raw = str(data.token, 4000);
@@ -166,6 +209,10 @@ async function coreAccount(request, env) {
     return fail(env, request, status, profile.error, 'Core Account sign-in is not available yet.');
   }
 
+  return signInProfile(env, request, profile);
+}
+
+async function signInProfile(env, request, profile, extra) {
   const ts = now();
   let row = await env.d1
     .prepare('SELECT * FROM users WHERE provider = ? AND provider_sub = ?')
@@ -213,7 +260,7 @@ async function coreAccount(request, env) {
   const user = publicUser(row);
   await cacheProfile(env, user);
   const session = await createSession(env, row.id);
-  return json(env, request, { ok: true, user, ...session, sync_interval_hours: syncHours(env) });
+  return json(env, request, { ok: true, user, ...session, sync_interval_hours: syncHours(env), ...(extra || {}) });
 }
 
 async function logout(request, env) {
