@@ -39,21 +39,29 @@ A visitor costs zero.
 
 ---
 
-## Setup (one time)
+## Deploy
+
+The KV namespace id and the D1 database id are already in `wrangler.toml`, so
+there is nothing to create. The bindings stay `kv` and `d1`.
 
 ```bash
-npm install -g wrangler   # or use npx
-wrangler login
+npx wrangler login
 
-wrangler kv namespace create kv          # copy the id into wrangler.toml
-wrangler d1 create core-engine-db        # copy the id into wrangler.toml
+# once, creates the tables in the remote database
+npx wrangler d1 execute d1 --remote --file=./schema.sql
 
-wrangler d1 execute core-engine-db --remote --file=./schema.sql
-wrangler deploy
+# every deploy
+npx wrangler deploy
 ```
 
-Then set the allowed origins in `wrangler.toml` (`ALLOWED_ORIGINS`) to the
-interface's real host, deploy again, and that is it.
+If `wrangler d1 execute d1` cannot find the database, the name in the dashboard
+is not `core-engine-db`; run it with the real name, or fix `database_name` in
+`wrangler.toml` to match.
+
+`ALLOWED_ORIGINS` in `wrangler.toml` is the CORS allowlist for the interface's
+real host. Change it when the domain changes, then deploy again.
+
+---
 
 Optional Core Account bridge:
 

@@ -14,12 +14,12 @@ SYNC_INTERVAL_HOURS = "8"
 
 [[kv_namespaces]]
 binding = "kv"
-id = "PASTE_KV_NAMESPACE_ID"
+id = "49907eb620714d85b03e3029c39e6768"
 
 [[d1_databases]]
 binding = "d1"
 database_name = "core-engine-db"
-database_id = "PASTE_D1_DATABASE_ID"
+database_id = "2cc258fc-fd35-413b-8530-4fa5fc52b388"
 
 [triggers]
 crons = ["17 3 * * *"]
