@@ -87,6 +87,7 @@ export default {
 
       if (path === '/v1/me' && method === 'GET') return me(request, env);
       if (path === '/v1/sync' && method === 'POST') return sync(request, env);
+      if (path === '/v1/history/sync' && method === 'POST') return sync(request, env);
 
       if (path === '/v1/history' && method === 'GET') return historyGet(request, env);
       if (path === '/v1/history' && method === 'DELETE') return historyClear(request, env);
@@ -299,7 +300,7 @@ async function sync(request, env) {
   if (auth.error) return fail(env, request, 401, auth.error, 'Sign in first.');
 
   const data = await body(request);
-  const queued = Array.isArray(data.searches) ? data.searches : [];
+  const queued = normalizeQueued(data);
   const days = ttlDays(env);
 
   let list = await readHistory(env, auth.user.id);
@@ -321,6 +322,26 @@ async function sync(request, env) {
     sync_interval_hours: syncHours(env),
     next_sync_at: now() + syncHours(env) * 3600,
   });
+}
+
+// The interface queues searches locally and flushes them here. Its entry shape
+// is its own, so accept either spelling instead of forcing one.
+function normalizeQueued(data) {
+  const raw = Array.isArray(data && data.searches)
+    ? data.searches
+    : Array.isArray(data && data.entries)
+      ? data.entries
+      : [];
+  const out = [];
+  for (const item of raw.slice(0, 300)) {
+    if (!item) continue;
+    const label = item.q ?? item.query ?? item.text ?? item.title ?? item.label ?? item.term;
+    if (!label) continue;
+    const kind = item.kind ?? item.type ?? item.k;
+    const at = Number(item.at ?? item.t ?? item.ts ?? item.time) || undefined;
+    out.push({ q: String(label).slice(0, 4000), kind: kind ? String(kind).slice(0, 16) : null, at });
+  }
+  return out;
 }
 
 async function historyGet(request, env) {
