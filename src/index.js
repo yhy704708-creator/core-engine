@@ -46,7 +46,7 @@ import {
   takeState as caTakeState,
 } from './lib/core-account.js';
 
-const VERSION = '0.1.1';
+const VERSION = '0.2.0';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const USERNAME_RE = /^[a-z0-9._-]{3,32}$/;
 
