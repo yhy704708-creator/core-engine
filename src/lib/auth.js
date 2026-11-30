@@ -1,3 +1,4 @@
+import { indexSession, unindexSession } from './service.js';
 // Core — engine: accounts and sessions.
 //
 // Two ways in:
@@ -64,6 +65,7 @@ export async function createSession(env, userId) {
   const value = token(32);
   const ttl = Number(env.SESSION_TTL_DAYS || 30) * 86400;
   await kvPut(env, `s:${value}`, { uid: userId, iat: now() }, ttl);
+  await indexSession(env, userId, value);
   return { token: value, expires_in: ttl };
 }
 
@@ -80,7 +82,10 @@ export async function readSession(env, request) {
 export async function dropSession(env, request) {
   const header = request.headers.get('Authorization') || '';
   if (!header.toLowerCase().startsWith('bearer ')) return false;
-  await kvDelete(env, `s:${header.slice(7).trim()}`);
+  const value = header.slice(7).trim();
+  const rec = await kvGet(env, `s:${value}`);
+  await kvDelete(env, `s:${value}`);
+  if (rec && rec.uid) await unindexSession(env, rec.uid, value);
   return true;
 }
 

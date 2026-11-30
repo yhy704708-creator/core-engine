@@ -31,6 +31,13 @@ import {
 import { now, uid } from './lib/store.js';
 import { ensureSchema } from './lib/schema.js';
 import {
+  denied,
+  findUser,
+  readSettings,
+  writeSettings,
+  revokeSessions,
+} from './lib/service.js';
+import {
   authorizeUrl as caAuthorizeUrl,
   configured as caConfigured,
   exchangeCode as caExchangeCode,
@@ -92,7 +99,14 @@ export default {
       if (path === '/v1/history' && method === 'GET') return historyGet(request, env);
       if (path === '/v1/history' && method === 'DELETE') return historyClear(request, env);
 
-      if (path === '/v1/core-account/profile' && method === 'GET') return coreProfile(request, env, url);
+      // Core Account -> Core. Service key, never a browser session.
+      if (path === '/v1/core-account/profile' && method === 'GET') return serviceProfile(request, env);
+      if (path === '/v1/core-account/state' && method === 'GET') return serviceState(request, env);
+      if (path === '/v1/core-account/history' && method === 'GET') return serviceHistory(request, env);
+      if (path === '/v1/core-account/history' && method === 'DELETE') return serviceHistoryClear(request, env);
+      if (path === '/v1/core-account/settings' && method === 'GET') return serviceSettingsGet(request, env);
+      if (path === '/v1/core-account/settings' && (method === 'PUT' || method === 'POST')) return serviceSettingsPut(request, env);
+      if (path === '/v1/core-account/revoke' && method === 'POST') return serviceRevoke(request, env);
 
       return fail(env, request, 404, 'not_found', 'No such route.');
     } catch (err) {
@@ -358,28 +372,92 @@ async function historyClear(request, env) {
   return json(env, request, { ok: true, history: [] });
 }
 
-// Core Account pulls a user's summary from here. Service token, not a session.
-async function coreProfile(request, env, url) {
-  const expected = env.CORE_ACCOUNT_SERVICE_TOKEN;
-  const given = request.headers.get('X-Core-Service') || '';
-  if (!expected) return fail(env, request, 501, 'not_configured', 'Core Account bridge is not configured.');
-  if (given !== expected) return fail(env, request, 403, 'forbidden', 'Bad service token.');
+// --- Core Account service bridge ---------------------------------------
+// Core Account is a server. It proves itself with X-Core-Service and names the
+// user by their Core Account sub. Nothing here trusts the browser.
 
-  const id = str(url.searchParams.get('user_id'), 64);
-  const email = str(url.searchParams.get('email'), 200).toLowerCase();
-  if (!id && !email) return fail(env, request, 400, 'missing_user', 'Pass user_id or email.');
+async function serviceUser(request, env) {
+  const bad = denied(env, request);
+  if (bad) {
+    const status = bad === 'not_configured' ? 501 : 403;
+    const message = bad === 'not_configured' ? 'Core Account bridge is not configured.' : 'Bad service key.';
+    return { error: fail(env, request, status, bad, message) };
+  }
+  const url = new URL(request.url);
+  const row = await findUser(env, url);
+  if (!row) return { error: fail(env, request, 404, 'not_found', 'No such user.') };
+  return { row, url };
+}
 
-  const row = id
-    ? await env.d1.prepare('SELECT * FROM users WHERE id = ?').bind(id).first()
-    : await env.d1.prepare('SELECT * FROM users WHERE email = ?').bind(email).first();
-  if (!row) return fail(env, request, 404, 'not_found', 'No such user.');
-
-  const list = await readHistory(env, row.id);
+async function serviceProfile(request, env) {
+  const got = await serviceUser(request, env);
+  if (got.error) return got.error;
   return json(env, request, {
     ok: true,
-    user: publicUser(row),
+    user: publicUser(got.row),
+    last_seen_at: got.row.last_seen_at,
+    history_days: ttlDays(env),
+  });
+}
+
+// One call for the account page: profile, settings and history together.
+async function serviceState(request, env) {
+  const got = await serviceUser(request, env);
+  if (got.error) return got.error;
+  const settings = await readSettings(env, got.row.id);
+  const list = await readHistory(env, got.row.id);
+  return json(env, request, {
+    ok: true,
+    user: publicUser(got.row),
+    last_seen_at: got.row.last_seen_at,
+    settings: settings.settings,
+    settings_updated_at: settings.updated_at,
     history_days: ttlDays(env),
     history: list,
-    last_seen_at: row.last_seen_at,
   });
+}
+
+async function serviceHistory(request, env) {
+  const got = await serviceUser(request, env);
+  if (got.error) return got.error;
+  const asked = Number(got.url.searchParams.get('limit')) || 300;
+  const limit = Math.min(Math.max(asked, 1), 300);
+  const list = await readHistory(env, got.row.id);
+  return json(env, request, {
+    ok: true,
+    user_id: got.row.id,
+    history_days: ttlDays(env),
+    count: list.length,
+    history: list.slice(0, limit),
+  });
+}
+
+async function serviceHistoryClear(request, env) {
+  const got = await serviceUser(request, env);
+  if (got.error) return got.error;
+  await clearHistory(env, got.row.id);
+  return json(env, request, { ok: true, cleared: true });
+}
+
+async function serviceSettingsGet(request, env) {
+  const got = await serviceUser(request, env);
+  if (got.error) return got.error;
+  const settings = await readSettings(env, got.row.id);
+  return json(env, request, { ok: true, user_id: got.row.id, ...settings });
+}
+
+async function serviceSettingsPut(request, env) {
+  const got = await serviceUser(request, env);
+  if (got.error) return got.error;
+  const data = await body(request);
+  const incoming = data && typeof data.settings === 'object' ? data.settings : data;
+  const saved = await writeSettings(env, got.row.id, incoming);
+  return json(env, request, { ok: true, user_id: got.row.id, ...saved });
+}
+
+async function serviceRevoke(request, env) {
+  const got = await serviceUser(request, env);
+  if (got.error) return got.error;
+  const revoked = await revokeSessions(env, got.row.id);
+  return json(env, request, { ok: true, user_id: got.row.id, revoked });
 }
