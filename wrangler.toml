@@ -12,6 +12,13 @@ SESSION_TTL_DAYS = "30"
 HISTORY_TTL_DAYS = "5"
 SYNC_INTERVAL_HOURS = "8"
 
+# Core Account sign-in. These two are public (the client id travels in the
+# authorize URL the browser visits), so they live here and are applied on every
+# deploy. The secret and the service token are Cloudflare secrets, never here.
+CORE_ACCOUNT_CLIENT_ID = "cc_e3757361057be706de88"
+CORE_ACCOUNT_REDIRECT_URI = "https://core.kz.ci/auth/callback"
+CORE_ACCOUNT_BASE = "https://core-account.yhy704708.workers.dev"
+
 [[kv_namespaces]]
 binding = "kv"
 id = "49907eb620714d85b03e3029c39e6768"
