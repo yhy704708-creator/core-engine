@@ -187,7 +187,8 @@ async function coreAccountStart(request, env) {
     return fail(env, request, 501, 'core_account_not_configured', 'Core Account sign-in is not set up yet.');
   }
   const state = await caOpenState(env, next);
-  return json(env, request, { ok: true, url: caAuthorizeUrl(env, state) });
+  const prompt = data.prompt === 'none' ? 'none' : '';
+  return json(env, request, { ok: true, url: caAuthorizeUrl(env, state, prompt) });
 }
 
 async function coreAccountExchange(request, env) {

@@ -31,13 +31,16 @@ export function configured(env) {
   return Boolean(c.clientId && c.clientSecret);
 }
 
-export function authorizeUrl(env, state) {
+export function authorizeUrl(env, state, prompt) {
   const c = config(env);
   const q = new URLSearchParams({
     client_id: c.clientId,
     redirect_uri: c.redirectUri,
     state,
   });
+  // prompt=none asks Core Account to answer without showing a page, which is
+  // what a silent sign in needs.
+  if (prompt) q.set('prompt', prompt);
   return c.authorize + '?' + q.toString();
 }
 
