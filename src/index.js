@@ -317,6 +317,17 @@ async function sync(request, env) {
   const queued = normalizeQueued(data);
   const days = ttlDays(env);
 
+  // Safe search travels with the sync, not with every search. The browser sends
+  // its current mode and when it last changed; the newer side wins, so a change
+  // made in Core Account lands on the next sync and a change made in the browser
+  // lands on the server the same way.
+  let stored = await readSettings(env, auth.user.id);
+  const incomingSettings = data && typeof data.settings === 'object' && data.settings ? data.settings : null;
+  const incomingAt = Number(data && data.settings_at) || 0;
+  if (incomingSettings && incomingAt > Number(stored.updated_at || 0)) {
+    stored = await writeSettings(env, auth.user.id, { ...stored.settings, ...incomingSettings });
+  }
+
   let list = await readHistory(env, auth.user.id);
   let written = 0;
   if (queued.length) {
@@ -333,6 +344,8 @@ async function sync(request, env) {
     history: list,
     stored: written,
     history_days: days,
+    settings: stored.settings,
+    settings_updated_at: stored.updated_at,
     sync_interval_hours: syncHours(env),
     next_sync_at: now() + syncHours(env) * 3600,
   });
