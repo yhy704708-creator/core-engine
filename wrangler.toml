@@ -7,7 +7,7 @@ compatibility_date = "2026-11-01"
 [vars]
 # Comma separated. Add/remove frontend origins here; never hardcode a domain in code.
 # The domain is expected to change, so this is config, not source.
-ALLOWED_ORIGINS = "https://core.kz.ci,https://coree.uu.me,http://localhost:8788"
+ALLOWED_ORIGINS = "https://core.kz.ci,https://search.core.kz.ci,https://core-659.pages.dev,https://search-crj.pages.dev,https://coree.uu.me,http://localhost:8788"
 SESSION_TTL_DAYS = "30"
 HISTORY_TTL_DAYS = "5"
 SYNC_INTERVAL_HOURS = "8"
@@ -17,6 +17,8 @@ SYNC_INTERVAL_HOURS = "8"
 # deploy. The secret and the service token are Cloudflare secrets, never here.
 CORE_ACCOUNT_CLIENT_ID = "cc_e3757361057be706de88"
 CORE_ACCOUNT_REDIRECT_URI = "https://core.kz.ci/auth/callback"
+# Each Core site signs in through its own callback; this list is the allow list.
+CORE_ACCOUNT_SITES = "https://core.kz.ci,https://search.core.kz.ci"
 CORE_ACCOUNT_BASE = "https://core-account.yhy704708.workers.dev"
 
 [[kv_namespaces]]
