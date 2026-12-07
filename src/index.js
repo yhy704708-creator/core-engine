@@ -39,7 +39,6 @@ import {
 } from './lib/service.js';
 import {
   authorizeUrl as caAuthorizeUrl,
-  redirectFor as caRedirectFor,
   configured as caConfigured,
   exchangeCode as caExchangeCode,
   userinfo as caUserinfo,
@@ -187,10 +186,9 @@ async function coreAccountStart(request, env) {
   if (!caConfigured(env)) {
     return fail(env, request, 501, 'core_account_not_configured', 'Core Account sign-in is not set up yet.');
   }
-  const redirect = caRedirectFor(env, request);
-  const state = await caOpenState(env, next, redirect);
+  const state = await caOpenState(env, next);
   const prompt = data.prompt === 'none' ? 'none' : '';
-  return json(env, request, { ok: true, url: caAuthorizeUrl(env, state, prompt, redirect) });
+  return json(env, request, { ok: true, url: caAuthorizeUrl(env, state, prompt) });
 }
 
 async function coreAccountExchange(request, env) {
@@ -202,7 +200,7 @@ async function coreAccountExchange(request, env) {
   const saved = await caTakeState(env, state);
   if (!saved) return fail(env, request, 400, 'bad_state', 'That sign in link expired. Try again.');
 
-  const exchanged = await caExchangeCode(env, code, saved.redirect);
+  const exchanged = await caExchangeCode(env, code);
   if (exchanged.error) {
     const status = exchanged.error === 'core_account_not_configured' ? 501 : 401;
     return fail(env, request, status, exchanged.error, 'Core Account rejected that sign in.');
