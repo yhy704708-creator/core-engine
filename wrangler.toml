@@ -16,6 +16,9 @@ SYNC_INTERVAL_HOURS = "8"
 # authorize URL the browser visits), so they live here and are applied on every
 # deploy. The secret and the service token are Cloudflare secrets, never here.
 CORE_ACCOUNT_CLIENT_ID = "cc_e3757361057be706de88"
+# Core Search is registered as its own Core Account app.
+CORE_SEARCH_CLIENT_ID = "cc_04b70be2d2ddcc5e3178"
+CORE_SEARCH_SITES = "https://search.core.kz.ci"
 CORE_ACCOUNT_REDIRECT_URI = "https://core.kz.ci/auth/callback"
 # Each Core site signs in through its own callback; this list is the allow list.
 CORE_ACCOUNT_SITES = "https://core.kz.ci,https://search.core.kz.ci"
