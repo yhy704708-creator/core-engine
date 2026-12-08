@@ -6,6 +6,8 @@
 
 const DEFAULT_BASE = 'https://core-account.yhy704708.workers.dev';
 const DEFAULT_REDIRECT = 'https://core.kz.ci/auth/callback';
+// Every Core site gets its own callback, so one sign in works across them all.
+const DEFAULT_SITES = 'https://core.kz.ci,https://search.core.kz.ci';
 const STATE_TTL = 600;
 
 function trim(value) {
@@ -31,11 +33,25 @@ export function configured(env) {
   return Boolean(c.clientId && c.clientSecret);
 }
 
-export function authorizeUrl(env, state, prompt) {
+export function sites(env) {
+  return String(env.CORE_ACCOUNT_SITES || DEFAULT_SITES)
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+// The callback belongs to whichever Core site asked, never to a fixed domain.
+export function redirectFor(env, request) {
+  const origin = String((request && request.headers && request.headers.get('Origin')) || '').replace(/\/+$/, '');
+  if (origin && sites(env).includes(origin)) return origin + '/auth/callback';
+  return String(env.CORE_ACCOUNT_REDIRECT_URI || DEFAULT_REDIRECT);
+}
+
+export function authorizeUrl(env, state, prompt, redirectUri) {
   const c = config(env);
   const q = new URLSearchParams({
     client_id: c.clientId,
-    redirect_uri: c.redirectUri,
+    redirect_uri: redirectUri || c.redirectUri,
     state,
   });
   // prompt=none asks Core Account to answer without showing a page, which is
@@ -45,9 +61,9 @@ export function authorizeUrl(env, state, prompt) {
 }
 
 // One time state, kept in KV so the callback cannot be replayed.
-export async function openState(env, next) {
+export async function openState(env, next, redirect) {
   const state = crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '');
-  await env.kv.put('oa:' + state, JSON.stringify({ next: next || '/' }), { expirationTtl: STATE_TTL });
+  await env.kv.put('oa:' + state, JSON.stringify({ next: next || '/', redirect: redirect || '' }), { expirationTtl: STATE_TTL });
   return state;
 }
 
@@ -64,7 +80,7 @@ export async function takeState(env, state) {
   }
 }
 
-export async function exchangeCode(env, code) {
+export async function exchangeCode(env, code, redirectUri) {
   const c = config(env);
   if (!configured(env)) return { error: 'core_account_not_configured' };
 
@@ -72,7 +88,7 @@ export async function exchangeCode(env, code) {
     grant_type: 'authorization_code',
     client_id: c.clientId,
     client_secret: c.clientSecret,
-    redirect_uri: c.redirectUri,
+    redirect_uri: redirectUri || c.redirectUri,
     code,
   });
 
