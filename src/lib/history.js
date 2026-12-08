@@ -57,46 +57,50 @@ export function prune(list, days) {
   return kept.slice(0, MAX_ENTRIES);
 }
 
-export async function readHistory(env, userId) {
+function sk(scope, userId) {
+  return scope ? scope + ':' + userId : userId;
+}
+
+export async function readHistory(env, userId, scope = '') {
   const days = ttlDays(env);
-  const cached = await kvGet(env, `h:${userId}`);
+  const cached = await kvGet(env, `h:${sk(scope, userId)}`);
   if (Array.isArray(cached)) return prune(cached, days);
   const { results } = await env.d1
     .prepare('SELECT q, kind, at FROM searches WHERE user_id = ? AND at >= ? ORDER BY at DESC LIMIT ?')
-    .bind(userId, now() - days * 86400, MAX_ENTRIES)
+    .bind(sk(scope, userId), now() - days * 86400, MAX_ENTRIES)
     .all();
   const list = (results || []).map((row) => ({ q: row.q, k: row.kind || null, t: row.at }));
-  await saveHistory(env, userId, list);
+  await saveHistory(env, userId, list, scope);
   return list;
 }
 
-export async function saveHistory(env, userId, list) {
-  await kvPut(env, `h:${userId}`, list, ttlDays(env) * 86400);
+export async function saveHistory(env, userId, list, scope = '') {
+  await kvPut(env, `h:${sk(scope, userId)}`, list, ttlDays(env) * 86400);
 }
 
-export async function mergeHistory(env, userId, incoming) {
+export async function mergeHistory(env, userId, incoming, scope = '') {
   const days = ttlDays(env);
-  const current = await readHistory(env, userId);
+  const current = await readHistory(env, userId, scope);
   const fresh = compactList(incoming);
   const merged = prune([...fresh, ...current], days);
-  await saveHistory(env, userId, merged);
+  await saveHistory(env, userId, merged, scope);
   return { merged, fresh: merged.filter((e) => fresh.some((f) => f.q === e.q && f.t === e.t)) };
 }
 
-export async function persistToD1(env, userId, entries) {
+export async function persistToD1(env, userId, entries, scope = '') {
   if (!entries.length) return 0;
   const statements = entries.map((e) =>
     env.d1
       .prepare('INSERT OR REPLACE INTO searches (user_id, at, q, kind) VALUES (?, ?, ?, ?)')
-      .bind(userId, e.t, e.q, e.k || null),
+      .bind(sk(scope, userId), e.t, e.q, e.k || null),
   );
   await env.d1.batch(statements);
   return statements.length;
 }
 
-export async function clearHistory(env, userId) {
-  await env.d1.prepare('DELETE FROM searches WHERE user_id = ?').bind(userId).run();
-  await kvPut(env, `h:${userId}`, [], ttlDays(env) * 86400);
+export async function clearHistory(env, userId, scope = '') {
+  await env.d1.prepare('DELETE FROM searches WHERE user_id = ?').bind(sk(scope, userId)).run();
+  await kvPut(env, `h:${sk(scope, userId)}`, [], ttlDays(env) * 86400);
 }
 
 export async function pruneAll(env) {

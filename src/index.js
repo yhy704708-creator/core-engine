@@ -109,6 +109,16 @@ export default {
       if (path === '/v1/core-account/settings' && (method === 'PUT' || method === 'POST')) return serviceSettingsPut(request, env);
       if (path === '/v1/core-account/revoke' && method === 'POST') return serviceRevoke(request, env);
 
+      // Core Account -> Core Search. Same bridge, its own history and settings.
+      if (path === '/v1/core-search/profile' && method === 'GET') return serviceProfile(request, env, 'cs');
+      if (path === '/v1/core-search/state' && method === 'GET') return serviceState(request, env, 'cs');
+      if (path === '/v1/core-search/history' && method === 'GET') return serviceHistory(request, env, 'cs');
+      if (path === '/v1/core-search/history' && method === 'DELETE') return serviceHistoryClear(request, env, 'cs');
+      if (path === '/v1/core-search/settings' && method === 'GET') return serviceSettingsGet(request, env, 'cs');
+      if (path === '/v1/core-search/settings' && (method === 'PUT' || method === 'POST')) return serviceSettingsPut(request, env, 'cs');
+      if (path === '/v1/core-search/revoke' && method === 'POST') return serviceRevoke(request, env, 'cs');
+
+
       return fail(env, request, 404, 'not_found', 'No such route.');
     } catch (err) {
       return fail(env, request, 500, 'engine_error', String(err && err.message ? err.message : err));
@@ -312,9 +322,20 @@ async function me(request, env) {
 
 // The one call a signed in browser makes per interval: identify, drop queued
 // searches, get the rolling window back. One request, both directions.
+function siteScope(env, request) {
+  const origin = String(request.headers.get('Origin') || '').replace(/\/+$/, '');
+  const sites = String(env.CORE_ACCOUNT_SITES || '')
+    .split(',')
+    .map((x) => x.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const search = sites.filter((x) => x !== 'https://core.kz.ci');
+  return search.includes(origin) ? 'cs' : '';
+}
+
 async function sync(request, env) {
   const auth = await requireUser(env, request);
   if (auth.error) return fail(env, request, 401, auth.error, 'Sign in first.');
+  const scope = siteScope(env, request);
 
   const data = await body(request);
   const queued = normalizeQueued(data);
@@ -324,19 +345,19 @@ async function sync(request, env) {
   // its current mode and when it last changed; the newer side wins, so a change
   // made in Core Account lands on the next sync and a change made in the browser
   // lands on the server the same way.
-  let stored = await readSettings(env, auth.user.id);
+  let stored = await readSettings(env, auth.user.id, scope);
   const incomingSettings = data && typeof data.settings === 'object' && data.settings ? data.settings : null;
   const incomingAt = Number(data && data.settings_at) || 0;
   if (incomingSettings && incomingAt > Number(stored.updated_at || 0)) {
-    stored = await writeSettings(env, auth.user.id, { ...stored.settings, ...incomingSettings });
+    stored = await writeSettings(env, auth.user.id, { ...stored.settings, ...incomingSettings }, scope);
   }
 
-  let list = await readHistory(env, auth.user.id);
+  let list = await readHistory(env, auth.user.id, scope);
   let written = 0;
   if (queued.length) {
-    const { merged, fresh } = await mergeHistory(env, auth.user.id, queued);
+    const { merged, fresh } = await mergeHistory(env, auth.user.id, queued, scope);
     list = merged;
-    written = await persistToD1(env, auth.user.id, fresh);
+    written = await persistToD1(env, auth.user.id, fresh, scope);
   }
 
   await touch(env, auth.user.id);
@@ -392,7 +413,7 @@ async function historyClear(request, env) {
 // Core Account is a server. It proves itself with X-Core-Service and names the
 // user by their Core Account sub. Nothing here trusts the browser.
 
-async function serviceUser(request, env) {
+async function serviceUser(request, env, scope = '') {
   const bad = denied(env, request);
   if (bad) {
     const status = bad === 'not_configured' ? 501 : 403;
@@ -402,11 +423,11 @@ async function serviceUser(request, env) {
   const url = new URL(request.url);
   const row = await findUser(env, url);
   if (!row) return { error: fail(env, request, 404, 'not_found', 'No such user.') };
-  return { row, url };
+  return { row, url, id: scope ? scope + ':' + row.id : row.id };
 }
 
-async function serviceProfile(request, env) {
-  const got = await serviceUser(request, env);
+async function serviceProfile(request, env, scope = '') {
+  const got = await serviceUser(request, env, scope);
   if (got.error) return got.error;
   return json(env, request, {
     ok: true,
@@ -417,11 +438,11 @@ async function serviceProfile(request, env) {
 }
 
 // One call for the account page: profile, settings and history together.
-async function serviceState(request, env) {
-  const got = await serviceUser(request, env);
+async function serviceState(request, env, scope = '') {
+  const got = await serviceUser(request, env, scope);
   if (got.error) return got.error;
-  const settings = await readSettings(env, got.row.id);
-  const list = await readHistory(env, got.row.id);
+  const settings = await readSettings(env, got.id, scope);
+  const list = await readHistory(env, got.id, scope);
   return json(env, request, {
     ok: true,
     user: publicUser(got.row),
@@ -433,12 +454,12 @@ async function serviceState(request, env) {
   });
 }
 
-async function serviceHistory(request, env) {
-  const got = await serviceUser(request, env);
+async function serviceHistory(request, env, scope = '') {
+  const got = await serviceUser(request, env, scope);
   if (got.error) return got.error;
   const asked = Number(got.url.searchParams.get('limit')) || 300;
   const limit = Math.min(Math.max(asked, 1), 300);
-  const list = await readHistory(env, got.row.id);
+  const list = await readHistory(env, got.id, scope);
   return json(env, request, {
     ok: true,
     user_id: got.row.id,
@@ -448,31 +469,31 @@ async function serviceHistory(request, env) {
   });
 }
 
-async function serviceHistoryClear(request, env) {
-  const got = await serviceUser(request, env);
+async function serviceHistoryClear(request, env, scope = '') {
+  const got = await serviceUser(request, env, scope);
   if (got.error) return got.error;
-  await clearHistory(env, got.row.id);
+  await clearHistory(env, got.id, scope);
   return json(env, request, { ok: true, cleared: true });
 }
 
-async function serviceSettingsGet(request, env) {
-  const got = await serviceUser(request, env);
+async function serviceSettingsGet(request, env, scope = '') {
+  const got = await serviceUser(request, env, scope);
   if (got.error) return got.error;
-  const settings = await readSettings(env, got.row.id);
+  const settings = await readSettings(env, got.id, scope);
   return json(env, request, { ok: true, user_id: got.row.id, ...settings });
 }
 
-async function serviceSettingsPut(request, env) {
-  const got = await serviceUser(request, env);
+async function serviceSettingsPut(request, env, scope = '') {
+  const got = await serviceUser(request, env, scope);
   if (got.error) return got.error;
   const data = await body(request);
   const incoming = data && typeof data.settings === 'object' ? data.settings : data;
-  const saved = await writeSettings(env, got.row.id, incoming);
+  const saved = await writeSettings(env, got.id, incoming, scope);
   return json(env, request, { ok: true, user_id: got.row.id, ...saved });
 }
 
-async function serviceRevoke(request, env) {
-  const got = await serviceUser(request, env);
+async function serviceRevoke(request, env, scope = '') {
+  const got = await serviceUser(request, env, scope);
   if (got.error) return got.error;
   const revoked = await revokeSessions(env, got.row.id);
   return json(env, request, { ok: true, user_id: got.row.id, revoked });

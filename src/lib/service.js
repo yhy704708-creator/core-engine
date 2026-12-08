@@ -34,8 +34,12 @@ export async function findUser(env, url) {
 // Settings are stored as one opaque JSON object per user. Core Account owns the
 // field names; we only keep them, so adding a switch there never needs a deploy
 // here.
-export async function readSettings(env, userId) {
-  const raw = await env.kv.get('set:' + userId);
+function sk(scope, userId) {
+  return scope ? scope + ':' + userId : userId;
+}
+
+export async function readSettings(env, userId, scope = '') {
+  const raw = await env.kv.get('set:' + sk(scope, userId));
   if (!raw) return { settings: {}, updated_at: null };
   try {
     const data = JSON.parse(raw);
@@ -45,10 +49,10 @@ export async function readSettings(env, userId) {
   }
 }
 
-export async function writeSettings(env, userId, settings) {
+export async function writeSettings(env, userId, settings, scope = '') {
   const updated = Math.floor(Date.now() / 1000);
   const clean = settings && typeof settings === 'object' && !Array.isArray(settings) ? settings : {};
-  await env.kv.put('set:' + userId, JSON.stringify({ settings: clean, updated_at: updated }));
+  await env.kv.put('set:' + sk(scope, userId), JSON.stringify({ settings: clean, updated_at: updated }));
   return { settings: clean, updated_at: updated };
 }
 
